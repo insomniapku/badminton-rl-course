@@ -14,21 +14,22 @@
 
 最终站位见 [`configs/stance_1055.json`](configs/stance_1055.json)。最后一轮筛选主要看发球过网和击球后的稳定性。选中的 `model_1055.pt` 导出时保留策略网络和训练所得的观测归一化，得到 `stance_1055.pt`。
 
-训练使用 Python 3.11、Isaac Lab 2.3.2、Isaac Sim 5.1.0、PyTorch 2.7、RSL-RL 3.1.2 和 TensorDict 0.8.3。各阶段的训练参数、续训和导出命令见[自对弈训练说明](training/README.md)。
+从零开始时，先完成环境安装和训练分支准备，再运行 `bash training/train_selfplay.sh ../badminton-train`。脚本会自动接上五阶段的检查点并导出 `local/stance_1055.pt`。首次跑通环境可加 `--smoke`，在每阶段只训练 2 轮。[安装、训练参数和导出说明](training/README.md)
 
 ## 生成自对弈材料
 
-以下命令从本仓库根目录运行。先准备课程的 `play` 分支。训练与评测在各自的 Python 环境中安装对应版本的课程包。[课程上游 BadmintonLab-Game](https://github.com/ailab-pku/BadmintonLab-Game)
+完成训练后，在本仓库根目录和已激活的 Isaac Lab Python 环境运行以下命令。安装 `play` 分支会切换同名课程包到评测源码。以后若要回到训练，重新执行 `python -m pip install -e ../badminton-train/source/badmintonlab_game`。[课程上游 BadmintonLab-Game](https://github.com/ailab-pku/BadmintonLab-Game)
 
 ```bash
 git clone --branch play https://github.com/ailab-pku/BadmintonLab-Game.git ../badminton-play
-git -C ../badminton-play checkout a5e078046324843b73b57a2b2f9d7f52a4ed469c
+git -C ../badminton-play checkout --detach a5e078046324843b73b57a2b2f9d7f52a4ed469c
 python -m pip install -e ../badminton-play/source/badmintonlab_game
+MODEL=local/stance_1055.pt    # 若前一步使用 --smoke，改为 local/stance_smoke.pt
 
 python scripts/make_player_configs.py \
   ../badminton-play/source/badmintonlab_game/badmintonlab_game/tasks/manager_based/badmintonlab_game/player0_cfg.py \
   outputs/submission
-cp local/stance_1055.pt outputs/submission/selfplay/policy.pt
+cp "$MODEL" outputs/submission/selfplay/policy.pt
 ```
 
 在 `outputs/submission/selfplay/` 中，将生成的 `player_cfg.py` 与训练导出的 `policy.pt` 配套使用。
@@ -37,11 +38,15 @@ cp local/stance_1055.pt outputs/submission/selfplay/policy.pt
 
 ```bash
 python scripts/matchups.py make outputs/selfplay-pairs.json \
-  --candidate stance1055 local/stance_1055.pt 120 \
+  --candidate selfplay outputs/submission/selfplay/policy.pt 120 \
   --stance configs/stance_1055.json --self-play
+KIT_ARGS=()
+if [[ -n ${ISAACSIM_ASSET_ROOT:-} ]]; then
+  KIT_ARGS=(--kit_args "--/persistent/isaac/asset_root/cloud=$ISAACSIM_ASSET_ROOT --/persistent/isaac/asset_root/default=$ISAACSIM_ASSET_ROOT")
+fi
 python scripts/measure_match.py --headless --plain-floor --device cuda:0 \
   --pairs outputs/selfplay-pairs.json --num_envs 12 --num_rallies 8 \
-  --seed 42 --output outputs/selfplay-42
+  --seed 42 --output outputs/selfplay-42 "${KIT_ARGS[@]}"
 python scripts/matchups.py summarize outputs/selfplay-pairs.json outputs/selfplay-42
 ```
 
