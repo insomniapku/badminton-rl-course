@@ -1,0 +1,270 @@
+diff --git a/scripts/rsl_rl/common.py b/scripts/rsl_rl/common.py
+index 0db3409..26485bc 100644
+--- a/scripts/rsl_rl/common.py
++++ b/scripts/rsl_rl/common.py
+@@ -26 +26,11 @@ def load_weights(runner, checkpoint):
+         runner.load(checkpoint, load_optimizer=False)
++
++
++def runner_config(cfg):
++    """Omit the newer CNN-sharing option when the installed PPO predates it."""
++    from rsl_rl.algorithms import PPO
++
++    config = cfg.to_dict()
++    if "share_cnn_encoders" not in signature(PPO).parameters:
++        config["algorithm"].pop("share_cnn_encoders", None)
++    return config
+diff --git a/scripts/rsl_rl/train.py b/scripts/rsl_rl/train.py
+index 9391860..60ddac2 100644
+--- a/scripts/rsl_rl/train.py
++++ b/scripts/rsl_rl/train.py
+@@ -8,5 +8,9 @@
+ import argparse
++import json
++import math
+ import os
+ import sys
++import traceback
+ from datetime import datetime
++from pathlib import Path
+ 
+@@ -21,2 +25,18 @@ parser.add_argument("--seed", type=int, default=None, help="Random seed (-1 samp
+ parser.add_argument("--max_iterations", type=int, default=None, help="Number of PPO iterations.")
++parser.add_argument("--save_interval", type=int, default=None, help="Iterations between checkpoints.")
++parser.add_argument(
++    "--recipe",
++    choices=("baseline", "shaped", "match", "stroke", "serve_recovery", "serve_recovery_match",
++             "rally_balance", "rally_balance_contact"),
++    default="baseline",
++    help="Training reward and physics configuration.",
++)
++parser.add_argument("--plain-floor", action="store_true",
++                    help="Skip the remote decorative floor material for offline simulation.")
++parser.add_argument("--stance-profile", type=Path, default=None,
++                    help="JSON with the x, y and yaw reset ranges in the negative-x half.")
++parser.add_argument("--resume-noise-scale", type=float, default=1.0,
++                    help="Scale Gaussian exploration at the start of a resumed run.")
++parser.add_argument("--reset-resume-optimizer", action="store_true",
++                    help="Load checkpoint weights and start with a fresh optimizer.")
+ parser.add_argument("--distributed", action="store_true", help="Train using multiple GPUs.")
+@@ -27,3 +47,10 @@ cli_args.add_rsl_rl_args(parser)
+ AppLauncher.add_app_launcher_args(parser)
++parser.set_defaults(enable_cameras=False)
+ args_cli, hydra_args = parser.parse_known_args()
++if not math.isfinite(args_cli.resume_noise_scale) or args_cli.resume_noise_scale <= 0.0:
++    parser.error("--resume-noise-scale must be a positive finite number.")
++if args_cli.resume_noise_scale != 1.0 and not args_cli.resume:
++    parser.error("--resume-noise-scale requires --resume.")
++if args_cli.reset_resume_optimizer and not args_cli.resume:
++    parser.error("--reset-resume-optimizer requires --resume.")
+ if args_cli.video:
+@@ -46,5 +73,7 @@ from isaaclab_tasks.utils.hydra import hydra_task_config
+ import badmintonlab_game.tasks  # noqa: F401
++from badmintonlab_game.initial_stance import mirrored_stance
+ from badmintonlab_game.tasks.manager_based.badmintonlab_game.shared_policy_wrapper import SharedPolicyVecEnvWrapper
++from badmintonlab_game.tasks.manager_based.badmintonlab_game.course_recipe import enable_game_recipe
+ 
+-from common import prepare_agent_cfg
++from common import prepare_agent_cfg, runner_config
+ 
+@@ -62,2 +91,25 @@ def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: RslRlOnPolicyRunnerCfg):
+         agent_cfg.max_iterations = args_cli.max_iterations
++    if args_cli.save_interval is not None:
++        agent_cfg.save_interval = args_cli.save_interval
++    if args_cli.recipe != "baseline":
++        rally_balance = args_cli.recipe in ("rally_balance", "rally_balance_contact")
++        serve_recovery = rally_balance or args_cli.recipe in ("serve_recovery", "serve_recovery_match")
++        enable_game_recipe(
++            env_cfg,
++            physics_dt=0.001 if rally_balance or args_cli.recipe in ("match", "serve_recovery_match") else 0.005,
++            stroke=serve_recovery or args_cli.recipe == "stroke",
++            serve_recovery=serve_recovery,
++            rally_balance=rally_balance,
++        )
++        if args_cli.recipe == "rally_balance_contact":
++            for rewards in (env_cfg.rewards, env_cfg.player_1_rewards):
++                rewards.legal_hit.weight = 4.0
++                rewards.recovery.weight = -10.0
++    if args_cli.plain_floor:
++        env_cfg.scene.terrain.visual_material = None
++    if args_cli.stance_profile is not None:
++        stance = json.loads(args_cli.stance_profile.read_text(encoding="utf-8"))
++        for side in (0, 1):
++            event = getattr(env_cfg.events, f"reset_robot_{side}_root")
++            event.params["pose_range"].update(mirrored_stance(stance, side))
+     if args_cli.device is not None:
+@@ -100,3 +152,3 @@ def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: RslRlOnPolicyRunnerCfg):
+         print(f"[INFO] Self-play: {env.court_count} courts, {env.num_envs} player samples per step.")
+-        runner = OnPolicyRunner(env, agent_cfg.to_dict(), log_dir=log_dir, device=agent_cfg.device)
++        runner = OnPolicyRunner(env, runner_config(agent_cfg), log_dir=log_dir, device=agent_cfg.device)
+         if os.path.isdir(os.path.join(os.path.dirname(__file__), "..", "..", ".git")):
+@@ -105,3 +157,12 @@ def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: RslRlOnPolicyRunnerCfg):
+             print(f"[INFO] Resuming from: {resume_path}")
+-            runner.load(resume_path)
++            if args_cli.reset_resume_optimizer:
++                runner.load(resume_path, load_optimizer=False)
++            else:
++                runner.load(resume_path)
++            if args_cli.resume_noise_scale != 1.0:
++                log_std = runner.alg.policy.log_std
++                with torch.no_grad():
++                    log_std.add_(math.log(args_cli.resume_noise_scale))
++                runner.alg.optimizer.state.pop(log_std, None)
++                print(f"[INFO] Exploration standard deviation scaled by {args_cli.resume_noise_scale:g}.")
+         dump_yaml(os.path.join(log_dir, "params", "env.yaml"), env_cfg)
+@@ -116,2 +177,6 @@ if __name__ == "__main__":
+         main()
++    except Exception:
++        traceback.print_exc()
++        sys.stderr.flush()
++        raise
+     finally:
+diff --git a/source/badmintonlab_game/badmintonlab_game/tasks/manager_based/badmintonlab_game/dual_agent_env.py b/source/badmintonlab_game/badmintonlab_game/tasks/manager_based/badmintonlab_game/dual_agent_env.py
+index 5c19e98..f363c92 100644
+--- a/source/badmintonlab_game/badmintonlab_game/tasks/manager_based/badmintonlab_game/dual_agent_env.py
++++ b/source/badmintonlab_game/badmintonlab_game/tasks/manager_based/badmintonlab_game/dual_agent_env.py
+@@ -27,2 +27,8 @@ class DualAgentBadmintonEnv(ManagerBasedRLEnv):
+         self.just_hit = torch.zeros((n, 2), dtype=torch.bool, device=self.device)
++        self._in_contact = torch.zeros_like(self.just_hit)
++        self.crossed_net = torch.zeros_like(self.just_hit)
++        self._shot_crossed_net = torch.zeros(n, dtype=torch.bool, device=self.device)
++        self.rally_had_low_root = torch.zeros_like(self.just_hit)
++        self.first_low_root = torch.zeros_like(self.just_hit)
++        self.opening_cleared = torch.zeros_like(self._shot_crossed_net)
+         self.initial_hitter = torch.zeros(n, dtype=torch.long, device=self.device)
+@@ -37,2 +43,3 @@ class DualAgentBadmintonEnv(ManagerBasedRLEnv):
+         self.curr_shuttle_pos_w = torch.zeros((n, 3), device=self.device)
++        self._match_prev_shuttle_pos = torch.zeros_like(self.curr_shuttle_pos_w)
+         self.net_fault = torch.zeros(n, dtype=torch.bool, device=self.device)
+@@ -79,2 +86,8 @@ class DualAgentBadmintonEnv(ManagerBasedRLEnv):
+         self.action_manager.process_action(action.to(self.device))
++        if self.cfg.match_rules:
++            self.just_hit.zero_()
++            self.crossed_net.zero_()
++            self.net_fault.zero_()
++            self.out_fault.zero_()
++            self.rally_just_resolved.zero_()
+         self.recorder_manager.record_pre_step()
+@@ -92,2 +105,4 @@ class DualAgentBadmintonEnv(ManagerBasedRLEnv):
+             self._detect_landing()
++            if self.cfg.match_rules:
++                self._update_match_events()
+ 
+@@ -95,6 +110,17 @@ class DualAgentBadmintonEnv(ManagerBasedRLEnv):
+         self.common_step_counter += 1
+-        self._update_hits()
+-        self._update_rally_result()
++        if self.cfg.match_rules:
++            self.prev_shuttle_pos_w.copy_(self.curr_shuttle_pos_w)
++            self.curr_shuttle_pos_w.copy_(self._match_prev_shuttle_pos)
++            self._update_net_crossings()
++            self.outgoing_eval_step.copy_(
++                torch.where(self.just_hit, self.episode_length_buf[:, None] + 1, self.outgoing_eval_step)
++            )
++            self._advance_hit_state()
++        else:
++            self._update_hits()
++            self._update_rally_result()
+         self._update_approach_state()
+         self._update_return_history()
++        if self.cfg.rally_balance:
++            self._track_rally_balance()
+         self.reset_buf = self.termination_manager.compute()
+@@ -145,4 +171,8 @@ class DualAgentBadmintonEnv(ManagerBasedRLEnv):
+             self.outgoing_eval_step[hit, side] = self.episode_length_buf[hit] + 1
++        self._advance_hit_state()
++
++    def _advance_hit_state(self):
++        """Move each player's approach and recovery state after a control step."""
+         hit_ids = self.just_hit.nonzero(as_tuple=False)
+-        if hit_ids.numel() > 0:
++        if not self.cfg.match_rules and hit_ids.numel() > 0:
+             self.next_hitter[hit_ids[:, 0]] = 1 - hit_ids[:, 1]
+@@ -165,2 +195,65 @@ class DualAgentBadmintonEnv(ManagerBasedRLEnv):
+ 
++    def _update_match_events(self):
++        """Latch the first play-branch decision at physics-step resolution."""
++        contacts = torch.stack(
++            [
++                torch.linalg.vector_norm(sensor.data.force_matrix_w, dim=-1).flatten(1).amax(dim=1)
++                > self.cfg.hit_contact_threshold
++                for sensor in self._contacts
++            ],
++            dim=1,
++        )
++        new_contacts = contacts & ~self._in_contact
++        self._in_contact.copy_(contacts)
++        origins = self.scene.env_origins
++        shuttle_pos = self._shuttle.data.root_pos_w
++        local = shuttle_pos - origins
++        for side in range(2):
++            hit = new_contacts[:, side] & ~self.rally_resolved
++            high_serve = (self.last_hitter < 0) & (local[:, 2] > self.cfg.max_serve_height)
++            illegal = hit & ((self.next_hitter != side) | high_serve)
++            self.rally_loser.masked_fill_(illegal, side)
++            self.rally_resolved |= illegal
++            self.rally_just_resolved |= illegal
++
++            valid = hit & ~self.rally_resolved
++            self._shot_crossed_net &= ~valid
++            self.just_hit[:, side] |= valid
++            self.hit_count[:, side] += valid.long()
++            self.last_hitter.masked_fill_(valid, side)
++            self.next_hitter.masked_fill_(valid, 1 - side)
++
++        active = ~self.rally_resolved
++        net_fault = active & is_net_fault(self._match_prev_shuttle_pos - origins, local, self.cfg.court)
++        out_fault = active & (self.last_hitter >= 0) & is_out_of_bounds(local, self.cfg.court)
++        shot_fault = net_fault | out_fault
++        landed = active & self.shuttle_landed & ~shot_fault
++        hitter = torch.where(self.last_hitter >= 0, self.last_hitter, self.next_hitter)
++        landing_side = (local[:, 0] >= self.cfg.court.net_x).long()
++        self.rally_loser.copy_(torch.where(shot_fault, hitter, torch.where(landed, landing_side, self.rally_loser)))
++        resolved = shot_fault | landed
++        self.rally_resolved |= resolved
++        self.rally_just_resolved |= resolved
++        self.net_fault |= net_fault
++        self.out_fault |= out_fault
++        self._match_prev_shuttle_pos.copy_(shuttle_pos)
++
++    def _update_net_crossings(self):
++        """Identify first crossings in each legal shot at the policy control rate."""
++        net_x = self.scene.env_origins[:, 0] + self.cfg.court.net_x
++        previous = self.prev_shuttle_pos_w[:, 0] - net_x
++        current = self.curr_shuttle_pos_w[:, 0] - net_x
++        clean = ~self._shot_crossed_net & ~self.net_fault & ~self.out_fault & ~self.rally_resolved
++        self.crossed_net[:, 0] = clean & (self.last_hitter == 0) & (previous <= 0) & (current > 0)
++        self.crossed_net[:, 1] = clean & (self.last_hitter == 1) & (previous >= 0) & (current < 0)
++        self._shot_crossed_net |= self.crossed_net.any(dim=1)
++
++    def _track_rally_balance(self):
++        """Keep threshold and opening-shot history until the rally is scored."""
++        heights = torch.stack(tuple(robot.data.root_pos_w[:, 2] for robot in self._robots), dim=1)
++        low = (heights - self.scene.env_origins[:, 2:3]) < 0.55
++        self.first_low_root.copy_(low & ~self.rally_had_low_root)
++        self.rally_had_low_root |= low
++        self.opening_cleared |= self.crossed_net.any(dim=1) & (self.hit_count.sum(dim=1) == 1)
++
+     def _update_rally_result(self):
+@@ -281,2 +374,8 @@ class DualAgentBadmintonEnv(ManagerBasedRLEnv):
+         self.just_hit[env_ids] = False
++        self._in_contact[env_ids] = False
++        self.crossed_net[env_ids] = False
++        self._shot_crossed_net[env_ids] = False
++        self.rally_had_low_root[env_ids] = False
++        self.first_low_root[env_ids] = False
++        self.opening_cleared[env_ids] = False
+         self.next_hitter[env_ids] = opening_hitter
+@@ -308 +407,2 @@ class DualAgentBadmintonEnv(ManagerBasedRLEnv):
+         self.curr_shuttle_pos_w[env_ids] = new_pos
++        self._match_prev_shuttle_pos[env_ids] = new_pos
+diff --git a/source/badmintonlab_game/badmintonlab_game/tasks/manager_based/badmintonlab_game/dual_agent_env_cfg.py b/source/badmintonlab_game/badmintonlab_game/tasks/manager_based/badmintonlab_game/dual_agent_env_cfg.py
+index 37fe169..db3cc77 100644
+--- a/source/badmintonlab_game/badmintonlab_game/tasks/manager_based/badmintonlab_game/dual_agent_env_cfg.py
++++ b/source/badmintonlab_game/badmintonlab_game/tasks/manager_based/badmintonlab_game/dual_agent_env_cfg.py
+@@ -324,2 +324,5 @@ class DualAgentBadmintonEnvCfg(ManagerBasedRLEnvCfg):
+     process_reward_cap: int = 4
++    match_rules: bool = False
++    rally_balance: bool = False
++    max_serve_height: float = 1.15
+ 
